@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>新聞內文擷取器</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Noto Sans TC', sans-serif;
+      background: #f4f6f9;
+      min-height: 100vh;
+      padding: 2rem 1rem;
+      color: #222;
+    }
+    .container {
+      max-width: 800px;
+      margin: 0 auto;
+    }
+    h1 {
+      font-size: 1.6rem;
+      margin-bottom: 1.5rem;
+      color: #333;
+      text-align: center;
+    }
+    .input-row {
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1.5rem;
+    }
+    input[type="url"] {
+      flex: 1;
+      padding: 0.75rem 1rem;
+      border: 1px solid #ccd0d8;
+      border-radius: 8px;
+      font-size: 1rem;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+    input[type="url"]:focus { border-color: #4a90e2; }
+    button {
+      padding: 0.75rem 1.4rem;
+      background: #4a90e2;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      font-size: 1rem;
+      cursor: pointer;
+      transition: background 0.2s;
+      white-space: nowrap;
+    }
+    button:hover { background: #357abd; }
+    button:disabled { background: #aac4e8; cursor: not-allowed; }
+
+    #status {
+      text-align: center;
+      color: #888;
+      margin-bottom: 1rem;
+      min-height: 1.4rem;
+      font-size: 0.95rem;
+    }
+    #result {
+      background: #fff;
+      border-radius: 12px;
+      padding: 1.8rem 2rem;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.07);
+      display: none;
+      line-height: 1.85;
+    }
+    #result h2 {
+      font-size: 1.35rem;
+      margin-bottom: 1rem;
+      color: #111;
+      border-bottom: 2px solid #4a90e2;
+      padding-bottom: 0.5rem;
+    }
+    #result p { margin-bottom: 0.9rem; font-size: 1.02rem; }
+    #result .meta {
+      font-size: 0.85rem;
+      color: #888;
+      margin-bottom: 1rem;
+    }
+    .copy-btn {
+      margin-top: 1rem;
+      background: #6c757d;
+      font-size: 0.9rem;
+      padding: 0.5rem 1rem;
+    }
+    .copy-btn:hover { background: #545b62; }
+    .error { color: #e74c3c; text-align: center; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <h1>📰 新聞內文擷取器</h1>
+  <div class="input-row">
+    <input type="url" id="urlInput" placeholder="貼上新聞網址，例如 https://news.example.com/..." />
+    <button id="fetchBtn" onclick="fetchNews()">擷取內文</button>
+  </div>
+  <div id="status"></div>
+  <div id="result">
+    <h2 id="articleTitle"></h2>
+    <div class="meta" id="articleMeta"></div>
+    <div id="articleBody"></div>
+    <button class="copy-btn" onclick="copyText()">📋 複製全文</button>
+  </div>
+</div>
+
+<script>
+  // CORS Proxy 列表（依序嘗試）
+  const PROXIES = [
+    url => `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`,
+    url => `https://corsproxy.io/?${encodeURIComponent(url)}`,
+  ];
+
+  async function fetchWithProxy(targetUrl) {
+    // 嘗試 allorigins
+    try {
+      const res = await fetch(PROXIES[0](targetUrl));
+      if (res.ok) {
+        const json = await res.json();
+        if (json.contents) return json.contents;
+      }
+    } catch(e) {}
+
+    // 嘗試 corsproxy.io
+    try {
+      const res = await fetch(PROXIES[1](targetUrl));
+      if (res.ok) return await res.text();
+    } catch(e) {}
+
+    throw new Error('無法取得頁面，請確認網址是否正確，或該網站是否封鎖抓取。');
+  }
+
+  function extractContent(html, sourceUrl) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+
+    // 移除雜訊標籤
+    ['script','style','nav','header','footer','aside',
+     'iframe','noscript','form','button','figure img',
+     '.ad','[class*="ad-"]','[id*="sidebar"]','[class*="sidebar"]',
+     '[class*="recommend"]','[class*="related"]','[class*="social"]',
+     '[class*="share"]','[class*="comment"]','[class*="banner"]'
+    ].forEach(sel => {
+      try { doc.querySelectorAll(sel).forEach(el => el.remove()); } catch(e) {}
+    });
+
+    // 嘗試常見新聞語意標籤
+    const candidates = [
+      doc.querySelector('article'),
+      doc.querySelector('[itemprop="articleBody"]'),
+      doc.querySelector('[class*="article-body"]'),
+      doc.querySelector('[class*="article_body"]'),
+      doc.querySelector('[class*="articleBody"]'),
+      doc.querySelector('[class*="story-body"]'),
+      doc.querySelector('[class*="news-content"]'),
+      doc.querySelector('[class*="post-content"]'),
+      doc.querySelector('[class*="entry-content"]'),
+      doc.querySelector('main'),
+    ].filter(Boolean);
+
+    let bestEl = candidates[0] || doc.body;
+
+    // 若都不理想，用段落密度選擇
+    if (!candidates.length) {
+      let maxScore = 0;
+      doc.querySelectorAll('div, section').forEach(el => {
+        const paras = el.querySelectorAll('p');
+        const text = el.innerText || el.textContent || '';
+        const score = paras.length * 3 + text.length / 100;
+        if (score > maxScore) { maxScore = score; bestEl = el; }
+      });
+    }
+
+    // 標題
+    const title =
+      doc.querySelector('h1')?.textContent?.trim() ||
+      doc.querySelector('title')?.textContent?.trim() ||
+      '（未偵測到標題）';
+
+    // 日期
+    const dateMeta =
+      doc.querySelector('time')?.getAttribute('datetime') ||
+      doc.querySelector('[class*="date"]')?.textContent?.trim() ||
+      doc.querySelector('[class*="time"]')?.textContent?.trim() || '';
+
+    // 段落
+    const paragraphs = [...bestEl.querySelectorAll('p')]
+      .map(p => p.textContent.trim())
+      .filter(t => t.length > 20);
+
+    // 若段落太少，直接取純文字
+    let body = paragraphs.length >= 3
+      ? paragraphs
+      : (bestEl.textContent || '').split('\n')
+          .map(l => l.trim()).filter(l => l.length > 30);
+
+    return { title, date: dateMeta, paragraphs: body };
+  }
+
+  async function fetchNews() {
+    const url = document.getElementById('urlInput').value.trim();
+    if (!url) { setStatus('請先輸入網址', true); return; }
+    if (!url.startsWith('http')) { setStatus('請輸入完整網址（含 https://）', true); return; }
+
+    const btn = document.getElementById('fetchBtn');
+    btn.disabled = true;
+    setStatus('⏳ 正在擷取中，請稍候...');
+    document.getElementById('result').style.display = 'none';
+
+    try {
+      const html = await fetchWithProxy(url);
+      const { title, date, paragraphs } = extractContent(html, url);
+
+      document.getElementById('articleTitle').textContent = title;
+      document.getElementById('articleMeta').textContent =
+        (date ? `📅 ${date}  ` : '') + `🔗 ${url}`;
+
+      const bodyEl = document.getElementById('articleBody');
+      bodyEl.innerHTML = '';
+      if (paragraphs.length === 0) {
+        bodyEl.innerHTML = '<p style="color:#888">未能擷取到段落內文，該網站可能需要登入或有反爬蟲機制。</p>';
+      } else {
+        paragraphs.forEach(p => {
+          const el = document.createElement('p');
+          el.textContent = p;
+          bodyEl.appendChild(el);
+        });
+      }
+
+      document.getElementById('result').style.display = 'block';
+      setStatus(`✅ 擷取完成，共 ${paragraphs.length} 段落`);
+    } catch(e) {
+      setStatus(e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function setStatus(msg, isError = false) {
+    const el = document.getElementById('status');
+    el.textContent = msg;
+    el.className = isError ? 'error' : '';
+  }
+
+  function copyText() {
+    const title = document.getElementById('articleTitle').textContent;
+    const body = [...document.querySelectorAll('#articleBody p')]
+      .map(p => p.textContent).join('\n\n');
+    navigator.clipboard.writeText(title + '\n\n' + body)
+      .then(() => alert('✅ 已複製到剪貼簿！'))
+      .catch(() => alert('複製失敗，請手動選取文字。'));
+  }
+
+  // Enter 鍵觸發
+  document.getElementById('urlInput')
+    .addEventListener('keydown', e => { if (e.key === 'Enter') fetchNews(); });
+</script>
+</body>
+</html>
